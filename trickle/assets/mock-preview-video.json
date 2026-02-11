@@ -1,0 +1,5 @@
+{
+  "url": "https://resource.trickle.so/coding_trickle/sample_video.mp4",
+  "fallback_url": "https://www.w3schools.com/html/mov_bbb.mp4",
+  "description": "Standardized multi-source sample video to ensure playback compatibility across different browsers"
+}

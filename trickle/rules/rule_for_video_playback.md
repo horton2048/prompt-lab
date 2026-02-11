@@ -1,0 +1,11 @@
+When handling video playback in React
+- Always use `async/await` with `video.play()` as it returns a Promise.
+- Verify that the video element is still attached to the DOM using `document.body.contains(element)` before calling `play()`.
+- Wrap `play()` calls in a `try-catch` block to handle `AbortError`.
+- Implement `onError` handlers on all &lt;video&gt; tags to log specific `element.error` codes, messages, and `currentSrc` to diagnose "Unknown" errors, using `JSON.stringify` to ensure object details are visible in logs.
+- Always implement a proactive fallback strategy that switches the `src` to a verified reliable source upon any error event, adding at least a 100ms-200ms delay before re-calling `play()` to ensure browser state synchronization.
+- When switching video sources during recovery, explicitly call `video.removeAttribute('src')` and `video.load()` before setting the new source to clear the internal browser cache/state.
+- Implement verbose error logging for video elements including networkState and readyState to diagnose source accessibility issues.
+- Always use `e.currentTarget` instead of `e.target` in React event handlers for &lt;video&gt; elements to ensure access to the actual DOM element methods like `load()`.
+- Prefer using &lt;source&gt; tags within &lt;video&gt; for better browser negotiation.
+- Ensure `src` or `source.src` attribute is always a string and never an object.

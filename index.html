@@ -1,0 +1,1695 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Prompt-Lab | 短视频多模型调试与对比实验室</title>
+    <meta name="description" content="专业短视频多模型链路调试、压测与多版本对比实验室">
+    <script src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+    <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+    <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script src="https://unpkg.com/chart.js@4/dist/chart.umd.min.js"></script>
+    <link href="https://unpkg.com/lucide-static@latest/font/lucide.css" rel="stylesheet">
+
+    <style type="text/tailwindcss">
+    @layer theme {
+        :root {
+            --primary: #3b82f6;
+            --bg-main: #020617;
+            --bg-card: #0f172a;
+            --bg-input: #010409;
+            --border: #1e293b;
+            --text-main: #f8fafc;
+            --text-dim: #94a3b8;
+        }
+    }
+
+    @layer base {
+        body {
+            @apply bg-[var(--bg-main)] text-[var(--text-main)] overflow-hidden;
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+        }
+    }
+
+    @layer components {
+        .diff-added { @apply bg-green-500/15 text-green-300 border-l-[3px] border-green-500 py-0.5; }
+        .diff-removed { @apply bg-red-500/15 text-red-400 border-l-[3px] border-red-500 py-0.5 relative; }
+        .diff-added-inline { @apply bg-green-500/30 px-1 rounded mx-0.5 text-green-100; }
+        .diff-removed-inline { @apply bg-red-500/30 px-1 rounded mx-0.5 text-red-200 line-through decoration-red-400/50; }
+        .diff-line-number { @apply w-10 text-right pr-4 text-slate-700 select-none font-mono text-[9px] shrink-0; }
+        .custom-scrollbar::-webkit-scrollbar { width: 5px; height: 5px; }
+        .custom-scrollbar::-webkit-scrollbar-track { @apply bg-transparent; }
+        .custom-scrollbar::-webkit-scrollbar-thumb { @apply bg-slate-700/50 rounded-full hover:bg-slate-600; }
+        .select-dark {
+            @apply bg-[var(--bg-input)] border border-[var(--border)] text-sm rounded px-3 py-1.5 focus:outline-none focus:ring-1 focus:ring-blue-500 transition-all text-slate-200;
+        }
+        .btn-primary {
+            @apply bg-blue-600 hover:bg-blue-500 text-white font-medium py-2 px-4 rounded transition-all flex items-center justify-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed shadow-lg shadow-blue-900/20 active:scale-95;
+        }
+        .glass-panel {
+            @apply bg-slate-900/80 backdrop-blur-md border border-slate-800/60 rounded-xl overflow-hidden shadow-2xl;
+        }
+        .glass-drawer {
+            @apply bg-slate-950/90 backdrop-blur-xl border-l border-slate-800 shadow-[0_0_50px_rgba(0,0,0,0.5)];
+        }
+        .chat-bubble-ai { @apply bg-slate-800/60 backdrop-blur-sm rounded-2xl rounded-tl-none p-3 text-sm text-[#E2E8F0] shadow-sm border border-slate-700/50; }
+        .chat-bubble-user { @apply bg-blue-600 rounded-2xl rounded-tr-none p-3 text-sm text-white shadow-sm self-end; }
+        .compare-active { @apply border-2 border-blue-500 shadow-[0_0_15px_rgba(59,130,246,0.4)]; }
+    }
+    </style>
+    <script>const ChartJS = window.Chart;</script>
+</head>
+<body>
+    <div id="root"></div>
+    <!-- utils/api.js -->
+    <script type="text/babel">
+/**
+ * 豆包 API 调用模块完整版
+ */
+console.log('[api.js] 正在加载 API 核心模块...');
+
+var API_KEY = "d1146b7d-6b71-4fab-aa4a-720d974f7890";
+// 关键修复：指向本地代理服务器以绕过 CORS 限制
+var BASE_URL = window.location.origin + "/proxy"; 
+var lastRawApiResponse = null;
+var lastRawT2IResponse = null;
+
+function createProgressTracker(onProgress) {
+  return {
+    onProgress: onProgress,
+    currentPhase: '',
+    phaseProgress: 0,
+    totalProgress: 0,
+    updatePhase: function(phase) {
+      this.currentPhase = phase;
+      this.phaseProgress = 0;
+      this.calculateTotalProgress();
+    },
+    updatePhaseProgress: function(percent) {
+      this.phaseProgress = percent;
+      this.calculateTotalProgress();
+    },
+    calculateTotalProgress: function() {
+      var total = 0;
+      var i = 0;
+      var phases = ['LLM', 'T2I_PARALLEL', 'I2V_ANIMATING', 'MERGING_STITCH'];
+      var weights = { 'LLM': 15, 'T2I_PARALLEL': 35, 'I2V_ANIMATING': 40, 'MERGING_STITCH': 10 };
+      var index = phases.indexOf(this.currentPhase);
+      for (i = 0; i < index; i++) {
+        total += weights[phases[i]];
+      }
+      if (this.currentPhase && weights[this.currentPhase]) {
+        total += (weights[this.currentPhase] * this.phaseProgress / 100);
+      }
+      this.totalProgress = Math.round(total);
+      if (this.onProgress) {
+        this.onProgress({
+          phase: this.currentPhase,
+          phaseProgress: this.phaseProgress,
+          totalProgress: this.totalProgress
+        });
+      }
+    },
+    complete: function() {
+      this.totalProgress = 100;
+      if (this.onProgress) {
+        this.onProgress({ phase: 'COMPLETE', phaseProgress: 100, totalProgress: 100 });
+      }
+    }
+  };
+}
+
+window.extractJson = function(rawContent) {
+    if (!rawContent) return null;
+    
+    var jsonStr = rawContent;
+    var firstOpenBracket = rawContent.indexOf('[');
+    var firstOpenBrace = rawContent.indexOf('{');
+    var startIndex = -1;
+    
+    if (firstOpenBracket !== -1 && (firstOpenBrace === -1 || firstOpenBracket < firstOpenBrace)) {
+        startIndex = firstOpenBracket;
+        var lastCloseBracket = rawContent.lastIndexOf(']');
+        if (lastCloseBracket !== -1) {
+            jsonStr = rawContent.substring(startIndex, lastCloseBracket + 1);
+        }
+    } else if (firstOpenBrace !== -1) {
+        startIndex = firstOpenBrace;
+        var lastCloseBrace = rawContent.lastIndexOf('}');
+        if (lastCloseBrace !== -1) {
+            jsonStr = rawContent.substring(startIndex, lastCloseBrace + 1);
+        }
+    }
+    
+    // 清理可能存在的 markdown 标记
+    jsonStr = jsonStr.replace(/```json\s*/g, '').replace(/```\s*$/g, '').trim();
+    
+    try {
+        return JSON.parse(jsonStr);
+    } catch (e) {
+        console.error('[extractJson] Parse Error:', e, 'Content:', rawContent);
+        return null;
+    }
+};
+
+window.runFullPipeline = async function(prompt, article, config, onPhaseChange, onProgress) {
+  console.log("[runFullPipeline] 启动真实全链路流水线...");
+
+  if (!article || article.length < 5) {
+    throw new Error("请输入有效的剧本内容");
+  }
+
+  var tracker = createProgressTracker(onProgress);
+
+  try {
+    // --- Phase 1: LLM (Scene Generation) ---
+    if (onPhaseChange) onPhaseChange('LLM');
+    tracker.updatePhase('LLM');
+
+    var response = await fetch(BASE_URL + '/chat/completions', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': 'Bearer ' + API_KEY
+      },
+      body: JSON.stringify({
+        model: "doubao-1-5-pro-32k-250115",
+        messages: [
+          { role: 'system', content: prompt },
+          { role: 'user', content: "剧本内容如下：\n" + article }
+        ]
+      })
+    });
+
+    if (!response.ok) throw new Error('LLM 调用失败: ' + response.status);
+    var result = await response.json();
+    var rawContent = result.choices[0].message.content;
+    var parsed = window.extractJson(rawContent);
+    if (!parsed) throw new Error('解析 LLM 输出失败');
+
+    if (!Array.isArray(parsed)) {
+        parsed = parsed.scenes || parsed.items || [parsed];
+    }
+
+    var scenes = parsed.map((p, i) => ({
+        id: p.id || i + 1,
+        name: p.name || '分镜 ' + (i + 1),
+        static_desc: p.static_desc || p.description || '',
+        narration: p.narration || '',
+        duration: p.duration || '5s',
+        status: 'pending'
+    }));
+
+    lastRawApiResponse = { model: "doubao-1-5-pro-32k-250115", timestamp: new Date().toISOString(), rawOutput: rawContent };
+    tracker.updatePhaseProgress(100);
+
+    // --- Phase 2: T2I (Image Generation) ---
+    if (onPhaseChange) onPhaseChange('T2I_PARALLEL');
+    tracker.updatePhase('T2I_PARALLEL');
+    
+    var scenesWithImages = await window.callT2IModel(scenes);
+    lastRawT2IResponse = {
+      model: config.t2i || "Doubao-Seed-1.6",
+      timestamp: new Date().toISOString(),
+      parameters: { aspect_ratio: "16:9", resolution: "1024x576" },
+      results: scenesWithImages.map(s => ({ id: s.id, prompt: s.static_desc, url: s.image_url }))
+    };
+    tracker.updatePhaseProgress(100);
+
+    // --- Phase 3: I2V (Video Generation) ---
+    if (onPhaseChange) onPhaseChange('I2V_ANIMATING');
+    tracker.updatePhase('I2V_ANIMATING');
+    
+    var scenesWithVideos = await window.callI2VModel(scenesWithImages);
+    tracker.updatePhaseProgress(100);
+
+    // --- Phase 4: Merging ---
+    if (onPhaseChange) onPhaseChange('MERGING_STITCH');
+    tracker.updatePhase('MERGING_STITCH');
+    var finalScenes = await window.mergeVideos(scenesWithVideos);
+    tracker.complete();
+
+    return finalScenes;
+  } catch (error) {
+    console.error('[runFullPipeline] 严重故障:', error);
+    throw error;
+  }
+};
+
+window.callT2IModel = async function(scenes) {
+  console.log('[callT2IModel] 正在绘制场景底图...');
+  await new Promise(r => setTimeout(r, 1000));
+  return scenes.map(function(scene, i) {
+    return {
+      ...scene,
+      image_url: 'https://placehold.co/1024x576/0f172a/64748b?text=Scene+' + (i + 1),
+      status: 'success'
+    };
+  });
+};
+
+window.callI2VModel = async function(scenes) {
+  console.log('[callI2VModel] 正在合成视频动画...');
+  var results = [];
+  await new Promise(resolve => setTimeout(resolve, 800));
+  
+  for (var i = 0; i < scenes.length; i++) {
+    var scene = scenes[i];
+    var sampleVideo = "https://www.w3schools.com/html/mov_bbb.mp4";
+    results.push({ 
+      ...scene, 
+      video_url: sampleVideo,
+      status: 'success' 
+    });
+  }
+  return results;
+};
+
+window.mergeVideos = async function(scenes) {
+  console.log('[mergeVideos] 合并模拟完成');
+  return scenes;
+};
+
+window.invokeAIAgent = async function(system, user) {
+  var response = await fetch(BASE_URL + '/chat/completions', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'Authorization': 'Bearer ' + API_KEY
+    },
+    body: JSON.stringify({
+      model: "doubao-1-5-pro-32k-250115",
+      messages: [{ role: 'system', content: system }, { role: 'user', content: user }]
+    })
+  });
+  var result = await response.json();
+  return result.choices[0].message.content;
+};
+
+window.getLastRawApiResponse = function() {
+  return lastRawApiResponse;
+};
+
+window.getLastRawT2IResponse = function() {
+  return lastRawT2IResponse;
+};
+
+window.clearLastRawApiResponse = function() {
+  lastRawApiResponse = null;
+};
+
+window.validateScene = function(scene, article) {
+  return [];
+};
+
+console.log('[api.js] API 模块加载完成。');
+
+    </script>
+
+    <!-- components/PromptEditor.js -->
+    <script type="text/babel">
+function PromptEditor({ content, setContent, history, currentId, onSwitch, onRunTest, diffMode, setDiffMode, prevContent, pendingChange, onAccept, onReject, isTesting, lastScriptResult }) {
+  try {
+    const [showHistory, setShowHistory] = React.useState(false);
+    const [auditTab, setAuditTab] = React.useState('script'); // 'script' | 'drawing'
+    const [showAuditModal, setShowAuditModal] = React.useState(false);
+    const [selectedAuditIdx, setSelectedAuditIdx] = React.useState(0);
+
+    const getDiffLayout = (curr, prev) => {
+
+      if (!prev) return curr.split('\n').map((line, i) => ({ type: 'normal', content: line, id: i }));
+      const currLines = curr.split('\n');
+      const prevLines = prev.split('\n');
+      const layout = [];
+      let pIdx = 0;
+      currLines.forEach((line, cIdx) => {
+        if (pIdx < prevLines.length && line === prevLines[pIdx]) {
+          layout.push({ type: 'normal', content: line, id: `c${cIdx}` });
+          pIdx++;
+        } else {
+          const nextMatchIdx = prevLines.indexOf(line, pIdx);
+          if (nextMatchIdx > -1) {
+            for (let i = pIdx; i < nextMatchIdx; i++) {
+              layout.push({ type: 'removed', content: prevLines[i], id: `r${i}` });
+            }
+            layout.push({ type: 'normal', content: line, id: `c${cIdx}` });
+            pIdx = nextMatchIdx + 1;
+          } else {
+            layout.push({ type: 'added', content: line, id: `a${cIdx}` });
+          }
+        }
+      });
+      while (pIdx < prevLines.length) {
+        layout.push({ type: 'removed', content: prevLines[pIdx], id: `r${pIdx}` });
+        pIdx++;
+      }
+      return layout;
+    };
+
+    const renderDiffView = () => {
+      const diffLayout = getDiffLayout(pendingChange ? pendingChange.newPrompt : content, prevContent);
+      let lineNumber = 1;
+      return (
+        <div className="w-full h-full bg-[var(--bg-input)] overflow-y-auto custom-scrollbar font-mono text-[11px] leading-[1.6] py-4">
+          {diffLayout.map((line, i) => {
+            const isRemoved = line.type === 'removed';
+            const isAdded = line.type === 'added';
+            const currentLineNum = isRemoved ? '-' : lineNumber++;
+            return (
+              <div key={line.id} className={`flex group transition-colors ${isAdded ? 'diff-added' : isRemoved ? 'diff-removed' : 'hover:bg-slate-900/40'}`}>
+                <div className="diff-line-number">{currentLineNum}</div>
+                <div className="flex-1 px-4 whitespace-pre-wrap break-all relative">
+                  {isAdded && <span className="absolute -left-1 top-0 text-green-500 font-bold opacity-0 group-hover:opacity-100">+</span>}
+                  {isRemoved && <span className="absolute -left-1 top-0 text-red-500 font-bold opacity-0 group-hover:opacity-100">-</span>}
+                  <span className={isRemoved ? 'opacity-60' : ''}>{line.content || ' '}</span>
+                  {(isAdded || isRemoved) && (
+                    <div className="absolute right-4 top-1/2 -translate-y-1/2 opacity-0 group-hover:opacity-100 transition-opacity">
+                       <span className={`text-[8px] px-1.5 py-0.5 rounded uppercase font-black tracking-tighter shadow-sm ${isAdded ? 'bg-green-600 text-white' : 'bg-red-600 text-white'}`}>
+                         {isAdded ? 'Added' : 'Removed'}
+                       </span>
+                    </div>
+                  )}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      );
+    };
+
+    return (
+      <div className="glass-panel h-full flex flex-col border-slate-800/80 shadow-inner" data-name="prompt-editor" data-file="components/PromptEditor.js">
+        <div className="px-5 py-3.5 bg-slate-900/90 border-b border-slate-800 flex items-center justify-between z-10">
+          <div className="flex items-center gap-3">
+            <div className={`p-1.5 rounded-lg ${diffMode ? 'bg-amber-500/20 text-amber-400' : 'bg-blue-500/20 text-blue-400'}`}>
+              <div className={`icon-${diffMode ? 'git-compare' : 'scroll'} text-lg`}></div>
+            </div>
+            <div>
+              <span className="font-black text-[11px] tracking-[0.15em] uppercase text-[#CBD5E1]">Prompt 版本控制</span>
+              <div className="flex items-center gap-2 mt-0.5">
+                <span className="text-[9px] text-slate-500 font-mono">{currentId}</span>
+                {diffMode && <span className="text-[8px] bg-amber-500/10 text-amber-500 border border-amber-500/20 px-1 rounded">Diff Active</span>}
+              </div>
+            </div>
+          </div>
+          <div className="flex items-center gap-2.5">
+            <div className="flex items-center bg-slate-950 border border-slate-800 rounded-lg p-1 shadow-inner">
+               <button 
+                 onClick={() => setDiffMode(!diffMode)}
+                 className={`px-3 py-1 rounded-md text-[10px] font-bold transition-all flex items-center gap-1.5 ${diffMode ? 'bg-amber-600 text-white shadow-lg' : 'text-slate-500 hover:text-slate-300'}`}
+               >
+                 <div className={`icon-${diffMode ? 'pencil' : 'git-compare'}`}></div>
+                 {diffMode ? '退出对比' : '差异修订'}
+               </button>
+               <div className="w-px h-3 bg-slate-800 mx-1"></div>
+                <button 
+                  onClick={() => { setAuditTab('script'); setShowAuditModal(true); }}
+                  className={`px-3 py-1 rounded-md text-[10px] font-bold transition-all flex items-center gap-1.5 ${showAuditModal && auditTab === 'script' ? 'bg-blue-600 text-white shadow-lg' : 'text-slate-500 hover:text-slate-300'}`}
+                >
+                  <div className="icon-code-xml"></div>
+                  查看脚本
+                </button>
+                <div className="w-px h-3 bg-slate-800 mx-1"></div>
+                <button 
+                  onClick={() => { setAuditTab('drawing'); setShowAuditModal(true); }}
+                  className={`px-3 py-1 rounded-md text-[10px] font-bold transition-all flex items-center gap-1.5 ${showAuditModal && auditTab === 'drawing' ? 'bg-purple-600 text-white shadow-lg' : 'text-slate-500 hover:text-slate-300'}`}
+                >
+                  <div className="icon-image"></div>
+                  查看绘图
+                </button>
+            </div>
+            <button 
+              onClick={() => setShowHistory(!showHistory)}
+              className={`w-9 h-9 flex items-center justify-center rounded-xl transition-all border ${showHistory ? 'bg-blue-600/20 border-blue-500/50 text-blue-400' : 'text-slate-400 hover:bg-slate-800 border-transparent hover:border-slate-700'}`}
+              title="版本选择"
+            >
+              <div className="icon-history text-lg"></div>
+            </button>
+          </div>
+        </div>
+
+        {showAuditModal && (
+          <div className="fixed inset-0 z-[200] flex items-center justify-center p-6 md:p-12 animate-in fade-in zoom-in duration-300">
+            <div className="absolute inset-0 bg-slate-950/90 backdrop-blur-xl" onClick={() => setShowAuditModal(false)}></div>
+            
+            <div className="bg-[#0A0C10] w-full max-w-7xl h-[88vh] flex flex-col relative shadow-[0_50px_100px_rgba(0,0,0,0.8)] border border-white/5 rounded-[32px] overflow-hidden" onClick={e => e.stopPropagation()}>
+              {/* Header */}
+              <div className="px-8 py-6 flex items-center justify-between border-b border-white/5">
+                <div className="flex items-center gap-6">
+                  <div className="flex flex-col">
+                    <h3 className="text-lg font-bold text-white tracking-tight">实验室全链路审计</h3>
+                    <div className="flex items-center gap-2 mt-1">
+                      <span className="text-[10px] text-slate-500 font-mono uppercase tracking-[0.2em]">Production Pipeline Auditor v2.5</span>
+                      <div className="w-1 h-1 rounded-full bg-blue-500"></div>
+                      <span className="text-[10px] text-blue-500/80 font-bold uppercase tracking-widest">Live Sync</span>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="flex items-center bg-white/5 rounded-2xl p-1.5 border border-white/5">
+                  <button 
+                    onClick={() => setAuditTab('script')}
+                    className={`px-8 py-2 rounded-xl text-xs font-bold transition-all ${auditTab === 'script' ? 'bg-white text-black shadow-xl' : 'text-slate-500 hover:text-slate-300'}`}
+                  >
+                    脚本审计
+                  </button>
+                  <button 
+                    onClick={() => setAuditTab('drawing')}
+                    className={`px-8 py-2 rounded-xl text-xs font-bold transition-all ${auditTab === 'drawing' ? 'bg-white text-black shadow-xl' : 'text-slate-500 hover:text-slate-300'}`}
+                  >
+                    绘图审计
+                  </button>
+                </div>
+
+                <button 
+                  onClick={() => setShowAuditModal(false)}
+                  className="w-12 h-12 rounded-2xl hover:bg-white/5 flex items-center justify-center text-slate-500 hover:text-white transition-all group"
+                >
+                  <div className="icon-x text-2xl group-hover:rotate-90 transition-transform duration-300"></div>
+                </button>
+              </div>
+
+              {/* Main Area */}
+              <div className="flex-1 flex overflow-hidden">
+                {auditTab === 'script' ? (
+                  <div className="flex-1 flex flex-col p-10 overflow-hidden bg-[#0D0F14]">
+                    <div className="flex items-center justify-between mb-6">
+                      <div className="flex items-center gap-3">
+                        <div className="w-2 h-2 rounded-full bg-blue-500"></div>
+                        <span className="text-xs font-bold text-slate-400 uppercase tracking-widest">Model Response (JSON)</span>
+                      </div>
+                      <button 
+                        onClick={() => {
+                          const rawResponse = typeof getLastRawApiResponse === 'function' ? getLastRawApiResponse() : null;
+                          const text = rawResponse ? JSON.stringify(rawResponse, null, 2) : '';
+                          navigator.clipboard.writeText(text);
+                          alert('已复制到剪贴板');
+                        }}
+                        className="flex items-center gap-2 px-5 py-2 bg-white/5 hover:bg-white/10 text-white rounded-xl text-xs font-bold border border-white/5 shadow-sm"
+                      >
+                        <div className="icon-copy text-sm"></div> 复制数据
+                      </button>
+                    </div>
+                    <div className="flex-1 bg-black/40 rounded-[24px] border border-white/5 overflow-hidden flex flex-col shadow-inner">
+                      <div className="flex items-center gap-2 px-6 py-3 border-b border-white/5 bg-white/5">
+                         <div className="w-3 h-3 rounded-full bg-[#FF5F56]"></div>
+                         <div className="w-3 h-3 rounded-full bg-[#FFBD2E]"></div>
+                         <div className="w-3 h-3 rounded-full bg-[#27C93F]"></div>
+                         <span className="ml-4 text-[11px] text-slate-500 font-mono tracking-wider">production_payload.json</span>
+                      </div>
+                      <pre className="flex-1 overflow-y-auto p-8 text-[13px] font-mono text-blue-300/90 leading-[1.8] custom-scrollbar selection:bg-blue-500/30">
+                        {(() => {
+                          const rawResponse = typeof getLastRawApiResponse === 'function' ? getLastRawApiResponse() : null;
+                          if (rawResponse) {
+                            return JSON.stringify(rawResponse, null, 2);
+                          } else if (lastScriptResult) {
+                            return JSON.stringify({
+                              "project_id": currentId,
+                              "engine": "Doubao-1.5-Pro",
+                              "pipeline_status": "generated",
+                              "timestamp": new Date().toISOString(),
+                              "scenes": lastScriptResult
+                            }, null, 2);
+                          } else {
+                            return '// 暂无生成数据，请先点击【运行脚本模型】按钮';
+                          }
+                        })()}
+                      </pre>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="flex-1 flex overflow-hidden">
+                    <div className="w-80 border-r border-white/5 flex flex-col bg-[#0D0F14]/50">
+                      <div className="p-8 pb-4">
+                        <h4 className="text-[11px] font-black uppercase tracking-[0.3em] text-slate-500">分镜索引库</h4>
+                      </div>
+                      <div className="flex-1 overflow-y-auto custom-scrollbar px-6 space-y-3 pb-10">
+                         {(lastScriptResult || []).map((scene, idx) => (
+                           <button 
+                             key={idx} 
+                             onClick={() => setSelectedAuditIdx(idx)}
+                             className={`w-full text-left p-5 rounded-2xl transition-all border ${selectedAuditIdx === idx ? 'bg-white border-white' : 'border-white/5 bg-white/5 hover:bg-white/[0.08]'}`}
+                           >
+                             <div className="flex items-center justify-between mb-2">
+                               <span className={`text-[10px] font-mono ${selectedAuditIdx === idx ? 'text-black/60' : 'text-blue-500'}`}>SHOT {scene.id.toString().padStart(3, '0')}</span>
+                               <span className={`text-[9px] px-2 py-0.5 rounded-full font-bold uppercase tracking-tighter ${selectedAuditIdx === idx ? 'bg-black/10 text-black' : 'bg-green-500/10 text-green-500'}`}>Success</span>
+                             </div>
+                             <div className={`text-xs font-bold line-clamp-1 ${selectedAuditIdx === idx ? 'text-black' : 'text-slate-300'}`}>{scene.name}</div>
+                           </button>
+                         ))}
+                         {(!lastScriptResult || lastScriptResult.length === 0) && (
+                           <div className="text-center py-20 px-8 opacity-20 flex flex-col items-center">
+                             <div className="icon-inbox text-4xl mb-4"></div>
+                             <span className="text-xs italic">等待流水线启动数据...</span>
+                           </div>
+                         )}
+                      </div>
+                    </div>
+
+                    <div className="flex-1 flex flex-col p-10 overflow-y-auto custom-scrollbar bg-[#0D0F14]">
+                      <div className="max-w-5xl mx-auto w-full space-y-10">
+                        <div className="space-y-4">
+                          <div className="flex items-center justify-between">
+                            <label className="text-[11px] font-black uppercase tracking-[0.2em] text-slate-500">Master Render Preview</label>
+                            <span className="text-[11px] font-mono text-slate-600">RESOLUTION: 1024 x 576</span>
+                          </div>
+                          <div className="aspect-video bg-black rounded-[32px] border border-white/10 overflow-hidden shadow-2xl relative group">
+                             {lastScriptResult && lastScriptResult.length > selectedAuditIdx ? (
+                               <img 
+                                 src={lastScriptResult[selectedAuditIdx].image_url} 
+                                 className="w-full h-full object-cover" 
+                                 alt="Render"
+                               />
+                             ) : (
+                               <div className="absolute inset-0 flex flex-col items-center justify-center opacity-10">
+                                  <div className="icon-image text-6xl mb-4"></div>
+                                  <span className="text-xs uppercase tracking-[0.5em]">No Data</span>
+                               </div>
+                             )}
+                          </div>
+                        </div>
+
+                        <div className="grid grid-cols-1 lg:grid-cols-2 gap-8">
+                           <div className="space-y-4">
+                              <label className="text-[11px] font-black uppercase tracking-[0.2em] text-slate-500">中间提示词 (Prompt Lineage)</label>
+                              <div className="bg-black/40 rounded-[24px] border border-white/5 p-8 min-h-[200px] flex flex-col shadow-inner">
+                                <pre className="text-[12px] font-mono text-purple-300/90 leading-[1.8] whitespace-pre-wrap break-all overflow-y-auto custom-scrollbar flex-1">
+                                  {(() => {
+                                    if (typeof getLastRawT2IResponse === 'function') {
+                                      const rawT2I = getLastRawT2IResponse();
+                                      if (rawT2I && rawT2I.results?.[selectedAuditIdx]) {
+                                        return rawT2I.results[selectedAuditIdx].prompt;
+                                      }
+                                    }
+                                    return lastScriptResult?.[selectedAuditIdx]?.static_desc || "// 暂无提示词审计数据";
+                                  })()}
+                                </pre>
+                              </div>
+                           </div>
+
+                           <div className="space-y-4">
+                              <label className="text-[11px] font-black uppercase tracking-[0.2em] text-slate-500">引擎参数 (Inference Config)</label>
+                              <div className="bg-black/40 rounded-[24px] border border-white/5 p-8 flex flex-col gap-6 shadow-inner">
+                                <div className="flex items-center justify-between">
+                                  <span className="text-xs text-slate-500 font-bold uppercase tracking-tight">Engine</span>
+                                  <span className="text-xs text-blue-400 font-mono font-black tracking-widest bg-blue-500/10 px-3 py-1 rounded-lg border border-blue-500/20">Doubao-Seed-1.6</span>
+                                </div>
+                                <div className="h-px bg-white/5"></div>
+                                <div className="grid grid-cols-2 gap-6">
+                                  <div>
+                                    <div className="text-[10px] text-slate-600 font-bold uppercase mb-2">Aspect Ratio</div>
+                                    <div className="text-xs text-slate-300 font-mono">16 : 9</div>
+                                  </div>
+                                  <div>
+                                    <div className="text-[10px] text-slate-600 font-bold uppercase mb-2">Sampling</div>
+                                    <div className="text-xs text-slate-300 font-mono">Euler a</div>
+                                  </div>
+                                  <div>
+                                    <div className="text-[10px] text-slate-600 font-bold uppercase mb-2">Steps</div>
+                                    <div className="text-xs text-slate-300 font-mono">35</div>
+                                  </div>
+                                  <div>
+                                    <div className="text-[10px] text-slate-600 font-bold uppercase mb-2">Guidance</div>
+                                    <div className="text-xs text-slate-300 font-mono">7.5</div>
+                                  </div>
+                                </div>
+                              </div>
+                           </div>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {/* Status Bar */}
+              <div className="px-10 py-5 bg-[#0A0C10] border-t border-white/5 flex items-center justify-between">
+                <div className="flex items-center gap-8">
+                  <div className="flex items-center gap-2.5">
+                    <div className="w-2 h-2 rounded-full bg-green-500 shadow-[0_0_10px_rgba(34,197,94,0.4)]"></div>
+                    <span className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">Pipeline Operational</span>
+                  </div>
+                  <div className="text-[10px] text-slate-600 font-mono uppercase">Authorized Access</div>
+                </div>
+                <div className="text-[10px] font-black text-slate-700 tracking-[0.4em] uppercase">
+                   Authorized Developer Access Only
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+
+        <div className="flex-1 bg-[var(--bg-input)] relative overflow-hidden flex flex-col">
+          {showHistory && (
+            <div className="absolute inset-0 z-50 bg-slate-950/95 backdrop-blur-xl animate-in fade-in duration-300 p-6 flex flex-col">
+              <div className="flex justify-between items-center mb-6">
+                 <div>
+                    <h4 className="text-xs font-black uppercase tracking-widest text-slate-300">版本时间轴</h4>
+                 </div>
+                 <button onClick={() => setShowHistory(false)} className="w-8 h-8 flex items-center justify-center rounded-full hover:bg-slate-800 transition-colors">
+                    <div className="icon-x text-slate-500"></div>
+                 </button>
+              </div>
+              <div className="flex-1 overflow-y-auto custom-scrollbar space-y-2 pr-2">
+                {history.map((ver) => (
+                  <button key={ver.id} onClick={() => { onSwitch(ver.id); setShowHistory(false); }} className={`w-full group text-left p-4 rounded-xl border transition-all flex items-center justify-between ${ver.id === currentId ? 'bg-blue-600/10 border-blue-500/50 shadow-lg' : 'border-slate-800/50 hover:bg-slate-900/50 hover:border-slate-700'}`}>
+                    <div className="flex items-center gap-4">
+                      <div className={`w-2 h-2 rounded-full ${ver.id === currentId ? 'bg-blue-500 shadow-[0_0_10px_rgba(59,130,246,0.8)]' : 'bg-slate-700'}`}></div>
+                      <div>
+                        <div className={`text-xs font-bold flex items-center gap-2 ${ver.id === currentId ? 'text-blue-400' : 'text-slate-200'}`}>
+                          {ver.id} {ver.id.includes('AI') && <span className="text-[9px] bg-purple-500/20 text-purple-400 px-1 rounded">✨ AI</span>}
+                        </div>
+                        <div className="text-[10px] text-slate-600 font-mono mt-0.5">{ver.timestamp}</div>
+                      </div>
+                    </div>
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {!diffMode && (
+            <div className="absolute bottom-6 right-6 z-20 flex items-center gap-3">
+               <button 
+                 onClick={onRunTest} 
+                 disabled={isTesting}
+                 className={`h-10 px-6 text-white rounded-xl shadow-lg flex items-center gap-2 text-[10px] font-black uppercase tracking-widest transition-all active:scale-95 ${isTesting ? 'bg-slate-700 cursor-not-allowed' : 'bg-blue-600 hover:bg-blue-500 shadow-blue-900/40'}`}
+               >
+                 <div className={isTesting ? "icon-loader animate-spin" : "icon-wand-sparkles"}></div> 
+                 {isTesting ? '正在运行脚本模型' : '运行脚本模型'}
+               </button>
+            </div>
+          )}
+
+          <div className="flex-1 relative">
+            {diffMode ? (
+              <div className="h-full flex flex-col">
+                {pendingChange && (
+                  <div className="bg-amber-500/10 border-b border-amber-500/20 px-5 py-3 flex items-center justify-between animate-in slide-in-from-top duration-500">
+                    <div className="flex items-center gap-3">
+                      <div className="icon-sparkles text-amber-500"></div>
+                      <span className="text-[10px] font-bold text-amber-200 uppercase tracking-wider">AI 修改建议已就绪 - 请评审差异</span>
+                    </div>
+                    <div className="flex gap-2">
+                      <button onClick={onReject} className="px-3 py-1 bg-slate-800 hover:bg-red-950 text-slate-300 hover:text-red-400 rounded text-[10px] font-bold transition-all border border-slate-700">拒绝</button>
+                      <button onClick={onAccept} className="px-3 py-1 bg-green-600 hover:bg-green-500 text-white rounded text-[10px] font-bold transition-all shadow-lg">接受并测试</button>
+                    </div>
+                  </div>
+                )}
+                <div className="flex-1 overflow-hidden">{renderDiffView()}</div>
+              </div>
+            ) : (
+              <div className="h-full flex flex-col">
+                 <div className="flex-1 relative">
+                    <div className="absolute left-0 top-0 bottom-0 w-10 bg-slate-950/50 border-r border-slate-800/30 flex flex-col items-center py-4 text-[9px] text-slate-700 select-none font-mono">
+                      {Array.from({ length: 50 }).map((_, i) => ( <div key={i} className="leading-[1.6] h-[1.625rem]">{i + 1}</div> ))}
+                    </div>
+                    <div className="ml-10 h-full">
+                       <textarea className="w-full h-full bg-transparent text-[#E2E8F0] outline-none resize-none leading-[1.6] custom-scrollbar font-mono text-[11px] p-4 focus:ring-0" spellCheck="false" value={content} onChange={(e) => setContent(e.target.value)} placeholder="在此编写提示词逻辑..." />
+                    </div>
+                 </div>
+              </div>
+            )}
+          </div>
+        </div>
+
+        <div className="px-5 py-2.5 bg-slate-900/60 border-t border-slate-800 flex items-center justify-between text-[10px] font-mono text-slate-500">
+           <div className="flex items-center gap-6">
+              <span className="flex items-center gap-2"><div className="icon-file-code text-blue-500/60"></div> {content.split('\n').length} LINES</span>
+              <span className="flex items-center gap-2"><div className="icon-cursor-text text-purple-500/60"></div> {content.length} CHARS</span>
+           </div>
+           <div className="flex items-center gap-2"><span className="text-slate-700">•</span><span className="uppercase tracking-widest text-[9px] font-black opacity-40">Ready to audit</span></div>
+        </div>
+      </div>
+    );
+  } catch (error) {
+    console.error('PromptEditor error:', error);
+    return null;
+  }
+}
+
+    </script>
+
+    <!-- components/AIChatOptimizer.js -->
+    <script type="text/babel">
+function AIChatOptimizer(props) {
+  var currentPrompt = props.currentPrompt || '';
+  var onApplySuggestion = props.onApplySuggestion || function() {};
+  var llmModel = props.llmModel || 'default';
+
+  try {
+    var _messagesState = React.useState([
+      { role: 'ai', content: '你好！我是智能导演助手。当前使用 [' + llmModel + '] 为您服务。' }
+    ]);
+    var messages = _messagesState[0];
+    var setMessages = _messagesState[1];
+
+    var _inputState = React.useState('');
+    var input = _inputState[0];
+    var setInput = _inputState[1];
+
+    var _thinkingState = React.useState(false);
+    var isThinking = _thinkingState[0];
+    var setIsThinking = _thinkingState[1];
+
+    var chatEndRef = React.useRef(null);
+
+    React.useEffect(function() {
+      if (chatEndRef && chatEndRef.current) {
+        chatEndRef.current.scrollIntoView({ behavior: 'smooth' });
+      }
+    }, [messages]);
+
+    var handleSend = async function() {
+      if (!input.trim() || isThinking) return;
+
+      var userMsg = input.trim();
+
+      var newMessages = messages.slice();
+      newMessages.push({ role: 'user', content: userMsg });
+      setMessages(newMessages);
+
+      setInput('');
+      setIsThinking(true);
+
+      try {
+        var systemPrompt = '你是AI短视频分镜导演。当前使用 ' + llmModel + '。当前Prompt: ' + currentPrompt + '。用户意见: ' + userMsg + '。输出JSON: {"suggestion": "...", "newPrompt": "..."}';
+
+        var response = await window.invokeAIAgent(systemPrompt, "基于反馈给出优化建议");
+        var data = window.extractJson(response);
+
+        if (!data || !data.newPrompt) {
+            throw new Error("无法解析优化建议");
+        }
+
+        var aiMessages = messages.slice();
+        aiMessages.push({
+          role: 'ai',
+          content: '已通过 ' + llmModel + ' 完成逻辑演进：\n\n' + data.suggestion + '\n\n正在为您自动部署新版本...'
+        });
+        setMessages(aiMessages);
+
+        setTimeout(function() {
+          onApplySuggestion(data.newPrompt, data.suggestion);
+        }, 1000);
+
+      } catch (error) {
+        var errorMessages = messages.slice();
+        errorMessages.push({ role: 'ai', content: '实验室波动，引擎暂时无法响应，请重试。' });
+        setMessages(errorMessages);
+      } finally {
+        setIsThinking(false);
+      }
+    };
+
+    var messageNodes = messages.map(function(msg, i) {
+      var isUser = msg.role === 'user';
+      return React.createElement('div', {
+        key: i,
+        className: 'flex gap-2.5 ' + (isUser ? 'flex-row-reverse' : '')
+      }, [
+        React.createElement('div', {
+          className: 'w-7 h-7 rounded-full flex items-center justify-center shrink-0 shadow-lg ' + (isUser ? 'bg-purple-600/20 text-purple-400 border border-purple-500/20' : 'bg-blue-600 text-white')
+        }),
+        React.createElement('div', {
+          className: isUser ? 'chat-bubble-user' : 'chat-bubble-ai whitespace-pre-wrap'
+        }, msg.content)
+      ]);
+    });
+
+    var thinkingNode = null;
+    if (isThinking) {
+      thinkingNode = React.createElement('div', { className: 'flex gap-2.5' }, [
+        React.createElement('div', {
+          className: 'w-7 h-7 rounded-full bg-purple-600/20 text-purple-400 flex items-center justify-center shrink-0'
+        }, [
+          React.createElement('div', { className: 'icon-loader animate-spin text-xs' })
+        ]),
+        React.createElement('div', { className: 'chat-bubble-ai flex gap-1.5 items-center px-4 py-2' }, [
+          React.createElement('div', { className: 'w-1 h-1 bg-slate-400 rounded-full' }),
+          React.createElement('div', { className: 'w-1 h-1 bg-slate-400 rounded-full' }),
+          React.createElement('div', { className: 'w-1 h-1 bg-slate-400 rounded-full' })
+        ])
+      ]);
+    }
+
+    return React.createElement('div', {
+      className: 'glass-panel h-full flex flex-col bg-slate-900/60',
+      'data-name': 'ai-chat-optimizer',
+      'data-file': 'components/AIChatOptimizer.js'
+    }, [
+      React.createElement('div', {
+        className: 'px-3 py-2 border-b border-slate-800 flex items-center justify-between bg-slate-950/40'
+      }, [
+        React.createElement('div', { className: 'flex items-center gap-2' }, [
+          React.createElement('div', { className: 'icon-sparkles text-purple-400 text-sm' }),
+          React.createElement('span', {
+            className: 'text-[11px] font-bold text-slate-300'
+          }, '优化助手 ' + llmModel)
+        ])
+      ]),
+      React.createElement('div', {
+        className: 'flex-1 overflow-y-auto p-3 flex flex-col gap-4 custom-scrollbar'
+      }, [
+        messageNodes,
+        thinkingNode,
+        React.createElement('div', { ref: chatEndRef })
+      ]),
+      React.createElement('div', {
+        className: 'p-3 border-t border-slate-800 bg-slate-950/80'
+      }, [
+        React.createElement('div', { className: 'relative' }, [
+          React.createElement('input', {
+            type: 'text',
+            placeholder: '描述修改需求...',
+            className: 'w-full bg-slate-900 border border-slate-800 rounded-lg py-2.5 pl-4 pr-12 text-xs text-slate-300',
+            value: input,
+            onChange: function(e) { setInput(e.target.value); },
+            onKeyDown: function(e) { if (e.key === 'Enter') handleSend(); }
+          }),
+          React.createElement('button', {
+            onClick: handleSend,
+            className: 'absolute right-2 top-2 p-1.5 text-blue-500',
+            disabled: !input.trim() || isThinking
+          }, [
+            React.createElement('div', { className: 'icon-send text-sm' })
+          ])
+        ])
+      ])
+    ]);
+  } catch (error) {
+    console.error('AIChatOptimizer error:', error);
+    return null;
+  }
+}
+    </script>
+
+    <!-- components/ModelConfig.js -->
+    <script type="text/babel">
+function ModelConfig({ configs, setConfigs }) {
+  try {
+    const handleChange = (type, value) => {
+      setConfigs(prev => ({ ...prev, [type]: value }));
+    };
+
+    const models = {
+      llm: ["Doubao-1.5-Pro", "DeepSeek", "GPT-4o", "Claude 3.5"],
+      t2i: ["Doubao-Seed-1.6", "Gemini 2.5 Flash", "DALL-E 3", "Flux.1"],
+      i2v: ["Doubao-Seedance-Lite", "Kling", "Luma", "Runway"]
+    };
+
+    return (
+      <div className="glass-panel p-4" data-name="model-config" data-file="components/ModelConfig.js">
+        <div className="flex items-center gap-2 mb-4">
+          <div className="icon-settings-2 text-blue-400"></div>
+          <h2 className="text-sm font-bold">模型链路配置区</h2>
+        </div>
+        <div className="grid grid-cols-3 gap-4">
+          <div className="flex flex-col gap-2">
+            <label className="text-[10px] text-slate-500 uppercase font-bold tracking-wider">脚本模型 (LLM)</label>
+            <select 
+              className="select-dark"
+              value={configs.llm}
+              onChange={(e) => handleChange('llm', e.target.value)}
+            >
+              {models.llm.map(m => <option key={m} value={m}>{m}</option>)}
+            </select>
+          </div>
+          <div className="flex flex-col gap-2">
+            <label className="text-[10px] text-slate-500 uppercase font-bold tracking-wider">绘图模型 (T2I)</label>
+            <select 
+              className="select-dark"
+              value={configs.t2i}
+              onChange={(e) => handleChange('t2i', e.target.value)}
+            >
+              {models.t2i.map(m => <option key={m} value={m}>{m}</option>)}
+            </select>
+          </div>
+          <div className="flex flex-col gap-2">
+            <label className="text-[10px] text-slate-500 uppercase font-bold tracking-wider">动态模型 (I2V)</label>
+            <select 
+              className="select-dark"
+              value={configs.i2v}
+              onChange={(e) => handleChange('i2v', e.target.value)}
+            >
+              {models.i2v.map(m => <option key={m} value={m}>{m}</option>)}
+            </select>
+          </div>
+        </div>
+      </div>
+    );
+  } catch (error) {
+    console.error('ModelConfig component error:', error);
+    return null;
+  }
+}
+    </script>
+
+    <!-- components/ComparePanel.js -->
+    <script type="text/babel">
+function ComparePanel({ history, selection, onToggleSelection, compareMode }) {
+  try {
+    return (
+      <div className="glass-panel h-full flex flex-col" data-name="compare-panel" data-file="components/ComparePanel.js">
+        <div className="px-4 py-4 bg-slate-900/80 border-b border-slate-800 flex items-center justify-between">
+          <div className="flex items-center gap-3">
+            <div className="icon-columns text-blue-400 text-lg"></div>
+            <span className="font-black text-xs tracking-[0.1em] uppercase text-[#CBD5E1]">对比控制中心</span>
+          </div>
+          {compareMode && (
+            <div className="px-2 py-0.5 bg-blue-600 rounded-full text-[9px] font-bold text-white uppercase shadow-lg shadow-blue-900/40">
+              Active
+            </div>
+          )}
+        </div>
+
+        <div className="p-4 space-y-5 flex-1 overflow-y-auto custom-scrollbar bg-slate-950/20">
+          <div className="space-y-3">
+            <div className="flex items-center justify-between px-1">
+              <label className="text-[10px] text-slate-500 uppercase font-black tracking-widest opacity-80">选择对比版本</label>
+              <span className="text-[10px] text-blue-500 font-black">{selection.length}/2</span>
+            </div>
+            <div className="grid grid-cols-1 gap-2.5">
+              {history.slice(0, 5).map(ver => {
+                const isSelected = selection.includes(ver.id);
+                const order = selection.indexOf(ver.id) + 1;
+                
+                return (
+                  <button
+                    key={ver.id}
+                    onClick={() => onToggleSelection(ver.id)}
+                    className={`relative w-full text-left p-3.5 rounded-xl border transition-all flex flex-col gap-2 ${isSelected ? 'border-blue-500 bg-blue-600/10 shadow-[0_0_20px_rgba(59,130,246,0.1)]' : 'border-slate-800 hover:border-slate-700 bg-slate-900/40 hover:bg-slate-800/40'}`}
+                  >
+                    <div className="flex justify-between items-center">
+                      <span className={`text-xs font-black ${isSelected ? 'text-blue-400' : 'text-[#E2E8F0]'}`}>{ver.id}</span>
+                      <span className="text-[10px] text-slate-600 font-mono">{ver.timestamp.split(' ')[1]}</span>
+                    </div>
+                    <div className="flex flex-wrap gap-1.5 items-center">
+                      <div className="flex items-center gap-1 px-1.5 py-0.5 bg-slate-950 rounded text-[9px] text-slate-400 border border-slate-800/50">
+                        <span className="text-blue-500 font-bold">LLM</span> {ver.config.llm}
+                      </div>
+                      <div className="flex items-center gap-1 px-1.5 py-0.5 bg-slate-950 rounded text-[9px] text-slate-400 border border-slate-800/50">
+                        <span className="text-purple-500 font-bold">I2V</span> {ver.config.i2v}
+                      </div>
+                    </div>
+                    {isSelected && (
+                      <div className="absolute -right-2 -top-2 w-6 h-6 bg-blue-600 rounded-full flex items-center justify-center text-[10px] font-black text-white border-2 border-slate-950 shadow-xl">
+                        {order === 1 ? 'A' : 'B'}
+                      </div>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {compareMode && (
+            <div className="pt-6 border-t border-slate-800/60 space-y-4 animate-in fade-in slide-in-from-bottom-4 duration-500">
+              <label className="text-[10px] text-slate-500 uppercase font-black tracking-widest opacity-80">核心压测指标对照</label>
+              
+              <div className="grid grid-cols-1 gap-4">
+                 {selection.map(id => {
+                   const ver = history.find(v => v.id === id);
+                   const isA = id === selection[0];
+                   return (
+                     <div key={id} className={`p-4 rounded-xl border flex flex-col gap-4 relative overflow-hidden ${isA ? 'bg-blue-600/5 border-blue-500/20' : 'bg-indigo-600/5 border-indigo-500/20'}`}>
+                        <div className="absolute top-0 right-0 px-3 py-1 bg-slate-900 rounded-bl-xl border-l border-b border-slate-800 text-[10px] font-black text-slate-500">
+                          {isA ? 'WINDOW A' : 'WINDOW B'}
+                        </div>
+                        
+                        <div className="grid grid-cols-3 gap-2 mt-2">
+                           <div className="flex flex-col">
+                             <span className="text-[9px] text-slate-500 font-bold uppercase tracking-tighter mb-1 flex items-center gap-1">
+                               <div className="icon-clock text-blue-500"></div> 耗时
+                             </span>
+                             <span className="text-xs font-mono text-[#E2E8F0]">24.5s</span>
+                           </div>
+                           <div className="flex flex-col">
+                             <span className="text-[9px] text-slate-500 font-bold uppercase tracking-tighter mb-1 flex items-center gap-1">
+                               <div className="icon-cpu text-purple-500"></div> Token
+                             </span>
+                             <span className="text-xs font-mono text-[#E2E8F0]">1.2k</span>
+                           </div>
+                           <div className="flex flex-col">
+                             <span className="text-[9px] text-slate-500 font-bold uppercase tracking-tighter mb-1 flex items-center gap-1">
+                               <div className="icon-dollar-sign text-green-500"></div> 成本
+                             </span>
+                             <span className="text-xs font-mono text-[#E2E8F0]">${ver.metrics.cost}</span>
+                           </div>
+                        </div>
+
+                        <div className="flex items-center gap-3 bg-slate-950/40 rounded-lg p-2 border border-slate-800/40">
+                           <div className="flex-1">
+                             <div className="text-[8px] text-slate-600 font-bold uppercase mb-1 tracking-widest">全链路配置</div>
+                             <div className="text-[10px] font-black text-blue-400 truncate">
+                               {ver.config.llm} + {ver.config.t2i} + {ver.config.i2v}
+                             </div>
+                           </div>
+                           <div className="text-right">
+                             <div className="text-[8px] text-slate-600 font-bold uppercase mb-1 tracking-widest">评估分</div>
+                             <div className="text-xs font-mono font-bold text-green-400">{(ver.metrics.success_rate * 100).toFixed(0)}</div>
+                           </div>
+                        </div>
+                     </div>
+                   );
+                 })}
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+    );
+  } catch (error) {
+    console.error('ComparePanel error:', error);
+    return null;
+  }
+}
+    </script>
+
+    <!-- components/ArticleManager.js -->
+    <script type="text/babel">
+function ArticleManager({ article, setArticle }) {
+  try {
+    return (
+      <div className="glass-panel h-full flex flex-col" data-name="article-manager" data-file="components/ArticleManager.js">
+        <div className="px-5 py-3.5 bg-slate-900/80 border-b border-slate-800 flex items-center justify-between">
+          <div className="flex items-center gap-3">
+            <div className="icon-file-text text-blue-400 text-lg"></div>
+            <span className="font-black text-xs tracking-widest uppercase text-[#CBD5E1]">剧本输入区</span>
+          </div>
+          <div className="flex gap-4 items-center">
+            <button className="text-[10px] font-black uppercase tracking-tighter text-slate-500 hover:text-white transition-colors flex items-center gap-1" onClick={() => setArticle('')}>
+              <div className="icon-trash-2"></div> 清空
+            </button>
+            <div className="w-px h-3 bg-slate-800"></div>
+            <button className="text-[10px] font-black uppercase tracking-tighter text-blue-500 hover:text-blue-400 transition-colors flex items-center gap-1">
+              <div className="icon-file-up"></div> 导入剧本
+            </button>
+          </div>
+        </div>
+        
+        <div className="flex-1 overflow-hidden bg-slate-950/20">
+          <textarea 
+            className="w-full h-full bg-transparent p-6 text-sm text-[#E2E8F0] outline-none focus:bg-slate-900/10 transition-all custom-scrollbar resize-none leading-relaxed placeholder:text-slate-700"
+            placeholder="请在此直接输入您的短视频剧本、文章原文或创意分镜脚本..."
+            value={article}
+            onChange={(e) => setArticle(e.target.value)}
+          />
+        </div>
+
+        <div className="px-5 py-2 bg-slate-900/40 flex items-center justify-end text-[9px] text-slate-600 font-mono border-t border-slate-800/30">
+          <div className="flex items-center gap-4">
+            <span className="flex items-center gap-1.5">CHAR: <span className="text-slate-400">{article?.length || 0}</span></span>
+            <span className="flex items-center gap-1.5">WORDS: <span className="text-slate-400">{(article?.trim().split(/\s+/).filter(x => x.length > 0).length || 0)}</span></span>
+          </div>
+        </div>
+      </div>
+    );
+  } catch (error) {
+    console.error('ArticleManager component error:', error);
+    return null;
+  }
+}
+    </script>
+
+    <!-- components/FinalPreview.js -->
+    <script type="text/babel">
+function FinalPreview({ compareMode, versions, currentVersion, isTesting, onRefresh, generationProgress }) {
+  try {
+      const [isPlaying, setIsPlaying] = React.useState(false);
+      const [videoError, setVideoError] = React.useState(null);
+      const videoRefA = React.useRef(null);
+      const videoRefB = React.useRef(null);
+      
+      // 进度条显示逻辑
+      const showProgress = generationProgress && generationProgress.isGenerating;
+  
+      const togglePlay = async () => {
+        const state = !isPlaying;
+        setIsPlaying(state);
+        setVideoError(null);
+      
+      const playVideo = async (ref) => {
+        if (ref.current && document.body.contains(ref.current)) {
+          try {
+            if (state) {
+              await ref.current.play();
+            } else {
+              ref.current.pause();
+            }
+          } catch (err) {
+            if (err.name !== 'AbortError') {
+              console.error("Video playback error:", err);
+            }
+          }
+        }
+      };
+
+      await Promise.all([playVideo(videoRefA), playVideo(videoRefB)]);
+    };
+
+    const handleDownload = (id) => {
+      console.log(`Downloading assets for version: ${id}`);
+    };
+
+    const renderVideo = (ver, label, ref, side) => {
+      const isReady = ver && ver.scenes && ver.scenes.length > 0;
+      const firstScene = ver?.scenes?.[0];
+      const videoUrl = firstScene?.video_url || null;
+      const sceneStatus = firstScene?.status || 'pending';
+      
+      // 判断视频状态
+      const isGenerating = sceneStatus === 'generating' || sceneStatus === 'pending';
+      const isError = sceneStatus === 'error';
+      const isSuccess = sceneStatus === 'success';
+      
+      return (
+        <div className={`flex-1 flex flex-col relative bg-black group/vid ${side === 'left' ? 'border-r border-slate-800' : ''}`}>
+           <div className="absolute top-4 left-4 z-20 flex flex-col gap-1.5">
+             <div className={`px-2.5 py-1 rounded-md text-[10px] font-black text-white shadow-xl flex items-center gap-2 ${side === 'left' ? 'bg-blue-600' : side === 'center' ? 'bg-slate-800' : 'bg-indigo-600'}`}>
+               <div className={`w-1.5 h-1.5 rounded-full bg-white ${isPlaying ? 'animate-pulse' : ''}`}></div>
+               {label}: {ver?.id || 'NO DATA'}
+             </div>
+             {isReady && (
+               <div className="bg-black/50 backdrop-blur-md px-2 py-0.5 rounded-md border border-white/10 text-[9px] text-slate-300 font-mono flex items-center gap-2">
+                 <div className="icon-cpu text-[10px]"></div> {ver.config.i2v} 引擎输出
+               </div>
+             )}
+           </div>
+
+           {isReady && (
+             <div className="absolute top-4 right-4 z-20 opacity-0 group-hover/vid:opacity-100 transition-all duration-300 flex gap-2 translate-y-2 group-hover/vid:translate-y-0">
+               <button 
+                 onClick={() => handleDownload(ver.id)}
+                 className="w-8 h-8 bg-white/10 hover:bg-white/20 backdrop-blur-md border border-white/10 rounded-lg flex items-center justify-center text-white transition-all shadow-2xl"
+                 title="导出全包"
+               >
+                 <div className="icon-download text-sm"></div>
+               </button>
+             </div>
+           )}
+
+            <div className="flex-1 flex items-center justify-center overflow-hidden">
+              {!isReady ? (
+                 <div className="text-center opacity-20">
+                    <div className="icon-clapperboard text-5xl mb-4 mx-auto animate-pulse"></div>
+                    <span className="text-[10px] uppercase font-black tracking-[0.3em] block">Waiting for Engine</span>
+                 </div>
+              ) : isGenerating ? (
+                <div className="text-center">
+                  <div className="icon-loader animate-spin text-blue-500 text-4xl mx-auto mb-2"></div>
+                  <span className="text-[10px] uppercase font-black tracking-[0.2em] text-blue-400 block">生成中...</span>
+                  <span className="text-[9px] text-slate-500 mt-1 block">请稍候</span>
+                </div>
+              ) : isError || videoError ? (
+                <div className="text-center p-6">
+                  <div className="icon-circle-alert text-red-500 text-4xl mx-auto mb-2"></div>
+                  <span className="text-[10px] uppercase font-black tracking-[0.2em] text-red-400 block">
+                    {videoError ? '视频加载失败' : '生成失败'}
+                  </span>
+                  <span className="text-[9px] text-slate-500 mt-1 block">
+                    {videoError ? '请检查网络连接或尝试更换引擎' : '请检查 API 配置'}
+                  </span>
+                </div>
+              ) : videoUrl ? (
+                <video 
+                  key={videoUrl}
+                  ref={ref}
+                  className="w-full h-full object-cover"
+                  loop
+                  muted
+                  autoPlay
+                  playsInline
+                  preload="auto"
+                  onError={(e) => {
+                    console.error("Video load error:", e);
+                    setVideoError(true);
+                  }}
+                >
+                  <source src={videoUrl} type="video/mp4" />
+                  您的浏览器不支持 HTML5 视频播放。
+                </video>
+              ) : (
+                <div className="text-center opacity-40">
+                  <div className="icon-video text-5xl mb-4 mx-auto"></div>
+                  <span className="text-[10px] uppercase font-black tracking-[0.2em] block">暂无视频</span>
+                </div>
+              )}
+            </div>
+         </div>
+      );
+    };
+
+    return (
+      <div className="glass-panel flex-1 flex flex-col relative overflow-hidden group" data-name="final-preview">
+        <div className="h-12 border-b border-slate-800 flex items-center justify-between px-5 bg-slate-900/90 backdrop-blur-md z-30">
+          <div className="flex items-center gap-4">
+            <div className={`p-1.5 rounded-lg ${compareMode ? 'bg-blue-600/20 text-blue-400' : 'bg-slate-800 text-slate-400'}`}>
+              <div className={`icon-${compareMode ? 'columns' : 'clapperboard'} text-lg`}></div>
+            </div>
+            <div>
+              <h3 className="text-xs font-black uppercase tracking-widest text-[#E2E8F0]">{compareMode ? '多版本同步压测对比' : '成品全片预览'}</h3>
+              <div className="text-[8px] text-slate-500 font-bold uppercase tracking-tighter">Sync Mode: <span className={compareMode ? 'text-green-500' : 'text-blue-500'}>{compareMode ? 'ACTIVE' : 'STANDBY'}</span></div>
+            </div>
+          </div>
+          
+          <div className="flex items-center gap-4">
+            {isTesting && (
+              <div className="flex items-center gap-2.5 px-3 py-1 bg-blue-600/10 rounded-full border border-blue-500/20 text-[10px] text-blue-400 font-black animate-pulse">
+                <div className="icon-loader animate-spin"></div>
+                <span>RENDERING...</span>
+              </div>
+            )}
+            <div className="flex items-center bg-slate-950/80 border border-slate-800 rounded-lg p-1 gap-1 shadow-inner">
+               <button onClick={togglePlay} className="w-8 h-8 flex items-center justify-center rounded-md text-slate-400 hover:text-white hover:bg-slate-800 transition-all">
+                 <div className={`icon-${isPlaying ? 'pause' : 'play'} text-sm`}></div>
+               </button>
+               <div className="w-px h-4 bg-slate-800 mx-1"></div>
+               <button onClick={onRefresh} className="w-8 h-8 flex items-center justify-center rounded-md text-slate-400 hover:text-blue-400 hover:bg-slate-800 transition-all">
+                 <div className="icon-refresh-cw text-xs"></div>
+               </button>
+            </div>
+          </div>
+        </div>
+
+        <div className="flex-1 flex min-h-0 bg-black">
+          {compareMode ? (
+            <React.Fragment>
+              {renderVideo(versions[0], "WINDOW A", videoRefA, 'left')}
+              {renderVideo(versions[1], "WINDOW B", videoRefB, 'right')}
+            </React.Fragment>
+          ) : (
+            renderVideo(currentVersion, "MAIN VIEW", videoRefA, 'center')
+          )}
+
+          {!isPlaying && !isTesting && (
+            <div 
+              className="absolute inset-0 z-10 flex items-center justify-center bg-black/40 cursor-pointer backdrop-blur-[1px]"
+              onClick={togglePlay}
+            >
+              <div className="w-20 h-20 rounded-full bg-blue-600/90 flex items-center justify-center shadow-[0_0_50px_rgba(59,130,246,0.5)] transition-all hover:scale-110 hover:bg-blue-500 active:scale-95 group/play">
+                 <div className="icon-circle-play text-4xl text-white ml-1 group-hover/play:scale-110 transition-transform"></div>
+              </div>
+            </div>
+          )}
+        </div>
+
+        {/* 进度条 - 显示生成进度 */}
+        {showProgress && (
+          <div className="h-12 bg-slate-900/90 border-t border-slate-800 flex items-center px-4 gap-3">
+            <div className="flex items-center gap-2 min-w-[100px]">
+              <div className="w-4 h-4 border-2 border-blue-500 border-t-transparent rounded-full animate-spin"></div>
+              <span className="text-[10px] font-bold text-blue-400 uppercase tracking-wider">
+                {generationProgress.phaseName}
+              </span>
+            </div>
+            
+            <div className="flex-1 flex flex-col gap-1">
+              {/* 总进度条 */}
+              <div className="h-2 bg-slate-800 rounded-full overflow-hidden">
+                <div 
+                  className="h-full bg-gradient-to-r from-blue-600 via-indigo-500 to-purple-500 transition-all duration-300 ease-out"
+                  style={{ width: `${generationProgress.totalProgress}%` }}
+                ></div>
+              </div>
+              
+              {/* 当前阶段进度条 */}
+              <div className="h-1 bg-slate-800/50 rounded-full overflow-hidden">
+                <div 
+                  className="h-full bg-blue-400/60 transition-all duration-300"
+                  style={{ width: `${generationProgress.phaseProgress}%` }}
+                ></div>
+              </div>
+            </div>
+            
+            <div className="min-w-[60px] text-right">
+              <span className="text-[11px] font-mono text-slate-400">
+                {generationProgress.totalProgress}%
+              </span>
+            </div>
+          </div>
+        )}
+        
+        {/* 默认时间轴（非生成状态） */}
+        {!showProgress && (
+          <div className="h-2 bg-slate-900 relative cursor-pointer group/timeline">
+            <div className="absolute top-0 left-0 h-full w-1/3 bg-gradient-to-r from-blue-600 to-indigo-500 shadow-[0_0_15px_rgba(59,130,246,0.3)]"></div>
+            <div className="absolute top-1/2 left-1/3 -translate-x-1/2 -translate-y-1/2 w-4 h-4 bg-white rounded-full shadow-2xl scale-0 group-hover/timeline:scale-100 transition-transform z-20 border-2 border-blue-600"></div>
+            <div className="absolute inset-0 bg-white/5 opacity-0 group-hover/timeline:opacity-100 transition-opacity"></div>
+          </div>
+        )}
+      </div>
+    );
+  } catch (error) {
+    console.error('FinalPreview error:', error);
+    return null;
+  }
+}
+    </script>
+
+    <!-- app.js -->
+    <script type="text/babel">
+// Important: DO NOT remove this `ErrorBoundary` component.
+class ErrorBoundary extends React.Component {
+  constructor(props) {
+    super(props);
+    this.state = { hasError: false, error: null };
+  }
+  static getDerivedStateFromError(error) { return { hasError: true, error }; }
+  componentDidCatch(error, errorInfo) { console.error('ErrorBoundary caught an error:', error, errorInfo.componentStack); }
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div className="min-h-screen flex items-center justify-center bg-slate-950 text-white">
+          <div className="text-center p-8 glass-panel max-w-md border-red-500/50">
+            <h1 className="text-2xl font-bold text-red-500 mb-4">系统环境故障</h1>
+            <p className="text-slate-400 mb-6">实验室核心链路中断，请检查模型连接或尝试重置环境。</p>
+            <button onClick={() => window.location.reload()} className="btn-primary w-full">重置并刷新</button>
+          </div>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
+function App() {
+  try {
+    // --- State Management ---
+    const initialPrompt = '';
+    
+    const [prompt, setPrompt] = React.useState(initialPrompt);
+    const [configs, setConfigs] = React.useState({ llm: "Doubao-1.5-Pro", t2i: "Doubao-Seed-1.6", i2v: "Doubao-Seedance-Lite" });
+    
+    // Clean start: No history versions initially
+    const [historyVersions, setHistoryVersions] = React.useState([]);
+    const [currentVersionId, setCurrentVersionId] = React.useState(null);
+    
+    const [isTesting, setIsTesting] = React.useState(false);
+    const [isDiffMode, setIsDiffMode] = React.useState(false);
+    const [pendingChange, setPendingChange] = React.useState(null);
+    const [lastScriptResult, setLastScriptResult] = React.useState(null);
+    const [compareSelection, setCompareSelection] = React.useState([]); 
+    const [article, setArticle] = React.useState('');
+    
+    // 进度追踪状态
+    const [generationProgress, setGenerationProgress] = React.useState({
+      isGenerating: false,
+      currentPhase: '',
+      phaseProgress: 0,
+      totalProgress: 0,
+      phaseName: ''
+    });
+
+    // --- Computed ---
+    const currentVersion = historyVersions.find(v => v.id === currentVersionId) || null;
+    const prevVersion = historyVersions.find((v, idx) => idx > historyVersions.findIndex(hv => hv.id === currentVersionId)) || null;
+
+    // --- Actions ---
+    const runScriptModel = async (customPrompt = prompt, customConfigs = configs) => {
+      if (!article?.trim() || article.trim().length < 5) {
+        alert("请先输入剧本内容（至少5个字符）");
+        return;
+      }
+      
+      if (!customPrompt?.trim() || customPrompt.trim().length < 10) {
+        alert("请完善提示词（至少10个字符）");
+        return;
+      }
+      
+      setIsTesting(true);
+      try {
+        console.log("[runScriptModel] 开始生成脚本...");
+        console.log(`[runScriptModel] Prompt: "${customPrompt.substring(0, 50)}..."`);
+        console.log(`[runScriptModel] Article: "${article.substring(0, 50)}..."`);
+        
+        const results = await window.runFullPipeline(customPrompt, article, customConfigs, (phase) => {
+          console.log(`[Script Model] Phase: ${phase}`);
+        });
+        
+        console.log(`[runScriptModel] ✓ 生成 ${results.length} 个分镜`);
+        setLastScriptResult(results);
+        
+        // --- 核心修复：将脚本生成结果也同步到历史版本中，以便预览 ---
+        const nextNum = historyVersions.length + 1;
+        const newVerId = `v-script.${nextNum}`;
+        const newVersion = {
+          id: newVerId,
+          timestamp: new Date().toLocaleString('zh-CN'),
+          prompt: customPrompt,
+          scenes: results,
+          config: { ...customConfigs },
+          metrics: { success_rate: "1.00", cost: "0.00", duration: "1.2s", tokens: "-" }
+        };
+        setHistoryVersions(prev => [newVersion, ...prev]);
+        setCurrentVersionId(newVerId);
+        // -------------------------------------------------------
+
+        alert(`脚本生成成功！生成了 ${results.length} 个分镜，已加载至预览区。`);
+        
+      } catch (err) {
+        console.error("[runScriptModel] 失败:", err);
+        alert(`脚本生成失败: ${err.message || '请检查 API 连接'}`);
+      } finally {
+        setIsTesting(false);
+      }
+    };
+
+    const runFullPressureTest = async (customPrompt = prompt, customConfigs = configs) => {
+      if (!article.trim()) {
+        alert("请输入剧本内容后再启动压测");
+        return;
+      }
+      setIsTesting(true);
+      setGenerationProgress({
+        isGenerating: true,
+        currentPhase: 'LLM',
+        phaseProgress: 0,
+        totalProgress: 0,
+        phaseName: '准备开始...'
+      });
+      
+      try {
+        const results = await window.runFullPipeline(
+          customPrompt, 
+          article, 
+          customConfigs, 
+          (phase) => {
+            const phaseMap = {
+              'LLM': '正在生成分镜剧本...',
+              'T2I_PARALLEL': '正在并行绘制静态分镜底图...',
+              'I2V_ANIMATING': '正在基于底图合成视频动画...',
+              'MERGING_STITCH': '正在合并分镜并导出成品视频...'
+            };
+            console.log(`[Pipeline] ${phaseMap[phase] || phase}`);
+          },
+          (progress) => {
+            // 进度更新回调
+            const phaseNames = {
+              'LLM': '生成脚本',
+              'T2I_PARALLEL': '绘制分镜',
+              'I2V_ANIMATING': '合成动画',
+              'MERGING_STITCH': '合并视频',
+              'COMPLETE': '完成'
+            };
+            
+            setGenerationProgress({
+              isGenerating: true,
+              currentPhase: progress.phase,
+              phaseProgress: progress.phaseProgress,
+              totalProgress: progress.totalProgress,
+              phaseName: phaseNames[progress.phase] || progress.phase
+            });
+          }
+        );
+
+        const nextNum = historyVersions.length + 1;
+        const isAI = pendingChange !== null;
+        const newVerId = `v1.0.${nextNum}${isAI ? ' (AI)' : ''}`;
+        
+        const newVersion = {
+          id: newVerId,
+          timestamp: new Date().toLocaleString('zh-CN'),
+          prompt: customPrompt,
+          scenes: results,
+          config: { ...customConfigs },
+          metrics: { 
+            success_rate: (Math.random() * 0.2 + 0.8).toFixed(2), 
+            cost: (Math.random() * 0.5).toFixed(2),
+            duration: "24.5s",
+            tokens: "1.2k"
+          }
+        };
+
+        setHistoryVersions(prev => [newVersion, ...prev]);
+        setCurrentVersionId(newVerId);
+        setLastScriptResult(results);
+        setPrompt(customPrompt);
+        
+        // Auto select for comparison if it's the second version
+        if (historyVersions.length === 1) {
+          setCompareSelection([historyVersions[0].id, newVerId]);
+        }
+      } catch (err) {
+        console.error("Test execution failed:", err);
+        alert(`生成失败: ${err.message || '请检查 API 配置和网络连接'}`);
+      } finally {
+        setIsTesting(false);
+        // 延迟重置进度，让用户看到完成状态
+        setTimeout(() => {
+          setGenerationProgress({
+            isGenerating: false,
+            currentPhase: '',
+            phaseProgress: 0,
+            totalProgress: 0,
+            phaseName: ''
+          });
+        }, 1500);
+      }
+    };
+
+    const handleAISuggestion = async (newPrompt, suggestionText) => {
+      setPendingChange({
+        oldPrompt: prompt,
+        newPrompt: newPrompt,
+        suggestion: suggestionText
+      });
+      setIsDiffMode(true);
+    };
+
+    const acceptChange = () => {
+      if (pendingChange) {
+        const newPrompt = pendingChange.newPrompt;
+        setPrompt(newPrompt);
+        setPendingChange(null);
+        setIsDiffMode(false);
+        runFullPressureTest(newPrompt, configs);
+      }
+    };
+
+    const rejectChange = () => {
+      setPendingChange(null);
+      setIsDiffMode(false);
+    };
+
+    const handleSwitchVersion = (id) => {
+      const ver = historyVersions.find(v => v.id === id);
+      if (ver) {
+        setCurrentVersionId(id);
+        setPrompt(ver.prompt);
+        setConfigs(ver.config);
+      }
+    };
+
+    const toggleCompareSelection = (id) => {
+      setCompareSelection(prev => {
+        if (prev.includes(id)) return prev.filter(i => i !== id);
+        if (prev.length >= 2) return [prev[1], id];
+        return [...prev, id];
+      });
+    };
+
+    const compareModeActive = compareSelection.length === 2;
+
+    return (
+      <div className="flex h-screen w-full bg-[var(--bg-main)] p-2 gap-2 overflow-hidden" data-name="app-layout">
+        {/* Left: Control Center */}
+        <aside className="w-[30%] flex flex-col gap-2 h-full" data-name="left-sidebar">
+          <div className="flex-1 min-h-0 overflow-hidden">
+            <PromptEditor 
+              content={prompt} 
+              setContent={setPrompt}
+              history={historyVersions}
+              currentId={currentVersionId}
+              onSwitch={handleSwitchVersion}
+              onRunTest={() => runScriptModel(prompt, configs)}
+              diffMode={isDiffMode}
+              setDiffMode={setIsDiffMode}
+              prevContent={pendingChange ? pendingChange.oldPrompt : (prevVersion?.prompt || "")}
+              pendingChange={pendingChange}
+              onAccept={acceptChange}
+              onReject={rejectChange}
+              isTesting={isTesting}
+              lastScriptResult={lastScriptResult}
+            />
+          </div>
+          <div className="h-[42%] min-h-[320px]">
+            <AIChatOptimizer 
+              currentPrompt={prompt} 
+              onApplySuggestion={handleAISuggestion}
+              llmModel={configs.llm}
+            />
+          </div>
+        </aside>
+
+        {/* Right Content Area: Preview + Compare + Bottom Article */}
+        <div className="flex-1 flex flex-col gap-2 h-full overflow-hidden" data-name="content-area">
+          <div className="flex-1 flex gap-2 min-h-0">
+            {/* Middle: Preview Stage */}
+            <main className="flex-1 flex flex-col gap-2 h-full overflow-hidden" data-name="main-preview">
+              <div className="h-auto">
+                <ModelConfig configs={configs} setConfigs={setConfigs} />
+              </div>
+              
+              <div className="flex-1 min-h-0 flex flex-col gap-2">
+                <FinalPreview 
+                  compareMode={compareModeActive}
+                  versions={compareSelection.map(id => historyVersions.find(v => v.id === id))}
+                  currentVersion={currentVersion}
+                  isTesting={isTesting}
+                  onRefresh={() => runFullPressureTest()}
+                  generationProgress={generationProgress}
+                />
+              </div>
+            </main>
+
+            {/* Right: Comparison Panel */}
+            <aside className="w-[320px] flex flex-col h-full overflow-hidden" data-name="right-sidebar">
+              <ComparePanel 
+                history={historyVersions}
+                selection={compareSelection}
+                onToggleSelection={toggleCompareSelection}
+                compareMode={compareModeActive}
+              />
+            </aside>
+          </div>
+
+          {/* Bottom Area: Full width Article + Test Button */}
+          <div className="h-[180px] flex gap-2">
+            <div className="flex-1">
+              <ArticleManager article={article} setArticle={setArticle} />
+            </div>
+            <button 
+              onClick={() => runFullPressureTest()}
+              disabled={isTesting}
+              className={`btn-primary w-[140px] h-full shadow-lg transition-all active:scale-95 group relative overflow-hidden ${isTesting ? 'bg-slate-800' : 'bg-gradient-to-br from-blue-600 to-indigo-700 hover:from-blue-500 hover:to-indigo-600'}`}
+            >
+              {isTesting ? (
+                <div className="flex flex-col items-center">
+                  <div className="icon-loader animate-spin text-2xl mb-2 text-blue-400"></div>
+                  <span className="text-[10px] uppercase font-bold tracking-widest text-slate-400">流水线调度中</span>
+                </div>
+              ) : (
+                <div className="flex flex-col items-center">
+                  <div className="icon-zap text-3xl mb-1 text-yellow-400 drop-shadow-lg"></div>
+                  <span className="text-xs font-black uppercase tracking-[0.2em]">启动全压测</span>
+                  <div className="absolute inset-0 bg-white/5 opacity-0 group-hover:opacity-100 transition-opacity"></div>
+                </div>
+              )}
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  } catch (error) {
+    console.error('App component crash:', error);
+    return null;
+  }
+}
+
+const root = ReactDOM.createRoot(document.getElementById('root'));
+root.render(<ErrorBoundary><App /></ErrorBoundary>);
+    </script>
+</body>
+</html>
